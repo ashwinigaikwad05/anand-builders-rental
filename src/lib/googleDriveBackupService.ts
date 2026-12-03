@@ -80,6 +80,17 @@ function clearCachedToken(): void {
   } catch (_) {}
 }
 
+/**
+ * Wrapper around fetch that invalidates the cached OAuth token on HTTP 401
+ */
+async function driveFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, init);
+  if (res.status === 401) {
+    clearCachedToken();
+  }
+  return res;
+}
+
 export interface DriveBackupFile {
   id: string;
   name: string;
@@ -128,15 +139,22 @@ export function loadGsiScript(): Promise<boolean> {
  * Request OAuth 2.0 access token using Google Identity Services (GIS)
  */
 export async function requestAccessToken({
-  prompt = '',
+  prompt,
   forceAccountSelect = false,
+  silentOnly = false,
 }: {
   prompt?: string;
   forceAccountSelect?: boolean;
+  silentOnly?: boolean;
 } = {}): Promise<string> {
   const validToken = getValidCachedToken();
   if (validToken && !forceAccountSelect) {
     return validToken;
+  }
+
+  // Background auto-backup must never open interactive Google login / account-chooser popups
+  if (silentOnly) {
+    throw new Error('Silent backup skipped: no active Google Drive access token.');
   }
 
   await loadGsiScript();
@@ -145,14 +163,18 @@ export async function requestAccessToken({
     throw new Error('Google Identity Services SDK is unavailable.');
   }
 
-  const connectedEmail = localStorage.getItem(KEY_EMAIL);
+  const connectedEmail = localStorage.getItem(KEY_EMAIL) || undefined;
+  const loginHint = !forceAccountSelect ? connectedEmail : undefined;
+  // Always set prompt explicitly (even '') so GIS never falls back to its default 'select_account'
+  const resolvedPrompt = forceAccountSelect ? (prompt || 'select_account') : (prompt ?? '');
 
   return new Promise((resolve, reject) => {
     try {
       tokenClientInstance = (window as any).google.accounts.oauth2.initTokenClient({
         client_id: GOOGLE_CLIENT_ID,
         scope: DRIVE_FILE_SCOPE,
-        hint: !forceAccountSelect && connectedEmail ? connectedEmail : undefined,
+        prompt: resolvedPrompt,
+        ...(loginHint ? { hint: loginHint } : {}),
         callback: (response: any) => {
           if (response.error) {
             if (response.error === 'popup_closed_by_user' || response.error === 'access_denied') {
@@ -175,12 +197,10 @@ export async function requestAccessToken({
         },
       });
 
-      const requestOptions: any = {};
-      if (prompt) {
-        requestOptions.prompt = prompt;
-      }
-      if (!forceAccountSelect && connectedEmail) {
-        requestOptions.hint = connectedEmail;
+      const requestOptions: Record<string, string> = { prompt: resolvedPrompt };
+      if (loginHint) {
+        requestOptions.login_hint = loginHint;
+        requestOptions.hint = loginHint;
       }
 
       tokenClientInstance.requestAccessToken(requestOptions);
@@ -194,7 +214,7 @@ export async function requestAccessToken({
  * Fetch connected Google account profile from Drive API
  */
 export async function fetchDriveUser(token: string): Promise<{ email: string | null; displayName: string | null }> {
-  const res = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
+  const res = await driveFetch('https://www.googleapis.com/drive/v3/about?fields=user', {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -214,7 +234,7 @@ export async function fetchDriveUser(token: string): Promise<{ email: string | n
 export async function findOrCreateBackupFolder(token: string, savedFolderId: string | null = null): Promise<string> {
   if (savedFolderId) {
     try {
-      const checkRes = await fetch(
+      const checkRes = await driveFetch(
         `https://www.googleapis.com/drive/v3/files/${savedFolderId}?fields=id,trashed,mimeType`,
         { headers: { Authorization: `Bearer ${token}` } }
       );
@@ -231,7 +251,7 @@ export async function findOrCreateBackupFolder(token: string, savedFolderId: str
 
   // Search existing active folder
   const queryParam = `mimeType='application/vnd.google-apps.folder' and name='${BACKUP_FOLDER_NAME}' and trashed=false`;
-  const listRes = await fetch(
+  const listRes = await driveFetch(
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(queryParam)}&spaces=drive&fields=files(id,name)&pageSize=10`,
     { headers: { Authorization: `Bearer ${token}` } }
   );
@@ -244,7 +264,7 @@ export async function findOrCreateBackupFolder(token: string, savedFolderId: str
   }
 
   // Create new folder
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
+  const createRes = await driveFetch('https://www.googleapis.com/drive/v3/files', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -282,7 +302,7 @@ export async function listDriveBackups(token: string, folderId: string): Promise
     url.searchParams.set('fields', 'nextPageToken,files(id,name,modifiedTime,size)');
     if (pageToken) url.searchParams.set('pageToken', pageToken);
 
-    const res = await fetch(url.toString(), {
+    const res = await driveFetch(url.toString(), {
       headers: { Authorization: `Bearer ${token}` },
     });
 
@@ -354,7 +374,7 @@ export async function uploadBackupJson({
 
   const method = existingFileId ? 'PATCH' : 'POST';
 
-  const res = await fetch(url, {
+  const res = await driveFetch(url, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -376,7 +396,7 @@ export async function uploadBackupJson({
  * Download raw JSON text of a backup file from Google Drive
  */
 export async function downloadBackupJson(token: string, fileId: string): Promise<string> {
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+  const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -390,7 +410,7 @@ export async function downloadBackupJson(token: string, fileId: string): Promise
  * Test Google Drive connection by querying 1 file
  */
 export async function testConnection(token: string, folderId: string): Promise<boolean> {
-  const res = await fetch(
+  const res = await driveFetch(
     `https://www.googleapis.com/drive/v3/files?q='${folderId}'+in+parents+and+trashed=false&spaces=drive&pageSize=1&fields=files(id)`,
     { headers: { Authorization: `Bearer ${token}` } }
   );
@@ -474,10 +494,8 @@ export const googleDriveBackupService = {
     if (isBusy) throw new Error('A backup or restore operation is already in progress.');
     isBusy = true;
     try {
-      const existingEmail = localStorage.getItem(KEY_EMAIL);
-      // If already connected and not explicitly forcing account switch, use hint and avoid forcing consent prompt
       const token = await requestAccessToken({
-        prompt: !existingEmail || forceAccountSelect ? '' : '',
+        prompt: forceAccountSelect ? 'select_account' : '',
         forceAccountSelect,
       });
       const user = await fetchDriveUser(token);
@@ -596,7 +614,10 @@ export const googleDriveBackupService = {
   /**
    * Backup Now
    */
-  backupNow: async (getCurrentData: () => any, { force = false } = {}) => {
+  backupNow: async (
+    getCurrentData: () => any,
+    { force = false, silentOnly = false }: { force?: boolean; silentOnly?: boolean } = {}
+  ) => {
     if (isBusy) throw new Error('A backup or restore operation is already in progress.');
     isBusy = true;
     try {
@@ -617,7 +638,15 @@ export const googleDriveBackupService = {
         };
       }
 
-      const token = await requestAccessToken();
+      if (silentOnly && !getValidCachedToken()) {
+        return {
+          uploaded: false,
+          skipped: true,
+          message: 'Automatic background backup skipped until next Drive session.',
+        };
+      }
+
+      const token = await requestAccessToken({ silentOnly });
       const folderId = await findOrCreateBackupFolder(token, settings.folderId);
       const now = new Date();
       const filename = backupFilenameForDate(now);
@@ -660,7 +689,7 @@ export const googleDriveBackupService = {
   },
 
   /**
-   * Background automatic backup check
+   * Background automatic backup check (never opens Google login/account-chooser popup)
    */
   maybeAutoBackup: async (getCurrentData: () => any) => {
     if (isBusy) return;
@@ -668,12 +697,13 @@ export const googleDriveBackupService = {
       const settings = googleDriveBackupService.getSettings();
       if (!settings.isConnected || !settings.automaticBackupEnabled) return;
       if (!isBackupDue(settings.lastBackupAt, new Date())) return;
+      if (!getValidCachedToken()) return;
 
-      console.log('[ANAND DRIVE] Automatic backup is due. Running in background...');
-      await googleDriveBackupService.backupNow(getCurrentData, { force: false });
+      console.log('[ANAND DRIVE] Automatic backup is due. Running silently in background...');
+      await googleDriveBackupService.backupNow(getCurrentData, { force: false, silentOnly: true });
       console.log('[ANAND DRIVE] Automatic backup finished successfully.');
     } catch (err: any) {
-      console.warn('[ANAND DRIVE] Automatic backup failed:', err?.message);
+      console.warn('[ANAND DRIVE] Automatic backup skipped:', err?.message);
     }
   },
 
